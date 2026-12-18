@@ -4,6 +4,9 @@
 Read-only towards the workspaces: it only reads Herdr/git/GitHub state. The --sidebar and
 --kind flags write display-only Herdr metadata, --notify shows Herdr notifications.
 
+While the focus phase of a pomodoro block runs (bin/orch-pomo), the board shows the focus workspaces
+and counts the rest, and notifications about other workspaces wait until the phase is over.
+
 Every full run writes the raw ranked items to state/items.json. state/overrides.toml (parked,
 snooze_until, ignore_question, note per workspace or PR) is applied when ranking, both for the
 board and for --todo, which renders TODO.md from state/items.json and keeps its Notes section.
@@ -22,7 +25,7 @@ import sys
 import textwrap
 import threading
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 
 HOME = Path.home()
@@ -45,6 +48,11 @@ CONFIG_DEFAULTS = {
     "beans": {"enabled": "auto", "config": None, "decision_tags": ["needs-decision"], "waiting_tags": [],
               "collapsed": ["blocked", "draft"]},
     "watch": {"interval": 60, "briefing_at": "09:00", "what_moved_at": "18:00", "agent": "orchestrator"},
+    # bin/orch-pomo: minutes of a focus phase and its break; every long_every-th block gets the long break.
+    "pomodoro": {"focus": 25, "break": 5, "long_break": 15, "long_every": 4},
+    # Columns of Herdr's tab row that the tab bar line (bin/orch-pomo bar) leaves free: 18 for the tabs plus
+    # the width of the other status entries; None = orch-pomo's default.
+    "bar_reserve": None,
 }
 WORKTREE_ROOT = None
 BASE_BRANCH_RE = re.compile(CONFIG_DEFAULTS["base_branches"])
@@ -60,10 +68,11 @@ BRIEFINGS = ROOT / "briefings"
 CACHE_FILE = STATE_DIR / "cache.json"
 HISTORY_FILE = STATE_DIR / "history.jsonl"
 REMOTE_TTL = 120
-INBOX_TTL = 300
 PROJECT_TTL = 300
 STATUS_COLORS = {"in progress": "cyan", "todo": "yellow", "under review": "purple", "blocked": "red",
                  "triaging": "orange", "new": "orange", "doing": "cyan", "waiting": "purple", "ready": "green"}
+BAR_FILE = STATE_DIR / "bar.json"
+WAITING_ON_YOU = ("agent-blocked", "agent-done")  # the agent handed the turn back
 TOKEN_SOURCE = "custom:orch"
 TOKENS = ("ci", "pr", "fb")
 
@@ -244,7 +253,7 @@ def load_config():
             data = {}
             warnings.append(f"{CONFIG_FILE.name} ignored: {error}")
         for key, value in data.items():
-            if key in ("watch", "beans") and isinstance(value, dict):
+            if key in ("watch", "beans", "pomodoro") and isinstance(value, dict):
                 config[key].update(value)
             elif key in config:
                 config[key] = value
@@ -700,43 +709,7 @@ def ci_running_text(number, ci):
     return text
 
 
-# ---------------------------------------------------------------------- inbox
-
-
-THREAD_FIELDS = "comments(last: 15) { nodes { author { login } createdAt } }"
-
-
-def thread_activity(keys, me):
-    """Per issue/PR key: your latest comment or review, and the latest one by someone else."""
-    activity = {}
-    keys = sorted(keys)
-    for start in range(0, len(keys), 20):
-        chunk = keys[start:start + 20]
-        parts = []
-        for i, key in enumerate(chunk):
-            repo, number = key.split("#")
-            owner, name = repo.split("/")
-            parts.append(f"t{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) "
-                         f"{{ issueOrPullRequest(number: {int(number)}) {{ ... on Issue {{ {THREAD_FIELDS} }} "
-                         f"... on PullRequest {{ {THREAD_FIELDS} reviews(last: 15) {{ nodes {{ author {{ login }} "
-                         f"createdAt: submittedAt }} }} }} }} }}")
-        try:
-            proc = subprocess.run(["gh", "api", "graphql", "-f", "query={ " + " ".join(parts) + " }"],
-                                  capture_output=True, text=True, timeout=60)
-            data = json.loads(proc.stdout or "{}").get("data") or {}  # partial data when a repo is inaccessible
-        except (OSError, subprocess.TimeoutExpired, ValueError):
-            raise GhError("thread activity")
-        for i, key in enumerate(chunk):
-            node = (data.get(f"t{i}") or {}).get("issueOrPullRequest") or {}
-            events = []
-            for field in ("comments", "reviews"):
-                for entry in (node.get(field) or {}).get("nodes", []):
-                    events.append(((entry.get("author") or {}).get("login"), parse_ts(entry.get("createdAt"))))
-            others = [(t, login) for login, t in events if t and is_human(login, me)]
-            last_other = max(others, default=(None, None))
-            activity[key] = {"mine": max([t for login, t in events if login == me and t], default=None),
-                             "other": last_other[0], "other_by": last_other[1]}
-    return activity
+# ------------------------------------------------------------- project boards
 
 
 def mirrored_key(title):
@@ -745,98 +718,16 @@ def mirrored_key(title):
     return f"{match[1]}#{match[2]}" if match else None
 
 
-def fetch_inbox(me):
-    """Review requests, unread participating notifications and recently active assigned issues."""
-    since = (date.today() - timedelta(days=2)).isoformat()
-    calls = {
-        "reviews": ["gh", "search", "prs", "--review-requested=@me", "--state=open", "--limit", "50",
-                    "--json", "number,title,repository,url,updatedAt,author"],
-        "notifications": ["gh", "api", "notifications?participating=true&per_page=50"],
-        "issues": ["gh", "search", "issues", "--assignee=@me", "--state=open", f"--updated=>={since}", "--limit", "50",
-                   "--json", "number,title,repository,url,updatedAt"],
-    }
-    raw = {}
-    for name, cmd in calls.items():
-        out = run(cmd)
-        if out is None:
-            raise GhError(name)
-        raw[name] = json.loads(out)
-    keys = set()
-    for note in raw["notifications"]:
-        match = re.search(r"/(?:issues|pulls)/(\d+)$", (note.get("subject") or {}).get("url") or "")
-        if match:
-            keys.add(f"{note['repository']['full_name']}#{match[1]}")
-            keys.add(mirrored_key(note["subject"].get("title")))
-    for issue in raw["issues"]:
-        keys.add(f"{issue['repository']['nameWithOwner']}#{issue['number']}")
-        keys.add(mirrored_key(issue["title"]))
-    raw["threads"] = thread_activity(filter(None, keys), me)
-    return raw
-
-
-def inbox_units(raw, workspace_keys):
-    units, seen = [], set(workspace_keys)
-    threads = raw.get("threads") or {}
-
-    def waiting(key, title):
-        """Latest comment by someone else that you have not answered, here or on the PR a tracker mirrors."""
-        thread, mirror = threads.get(key) or {}, threads.get(mirrored_key(title)) or {}
-        mine = max(filter(None, [thread.get("mine"), mirror.get("mine")]), default=None)
-        other = thread.get("other")
-        answered = mine is not None and (other is None or mine >= other)
-        return other, thread.get("other_by"), answered
-
-    def add(repo, number, title, url, updated, kind, prio, reason, alert=True, is_pr=True):
-        key = f"{repo}#{number}"
-        if key in seen or mirrored_key(title) in workspace_keys:
-            return
-        seen.add(key)
-        item_id = f"gh:{key}:{kind}"
-        units.append({
-            "workspace": key, "workspace_id": None, "inbox": True, "path": None, "machine": None, "agents": [],
-            "git": None, "tokens": {}, "linked_worktree": False, "active_at": parse_ts(updated),
-            "pr": {"key": key, "number": number, "title": title, "url": url, "state": "OPEN",
-                   "type": "pr" if is_pr else "issue", "ci": {"state": None}},
-            "items": [{"id": item_id, "kind": kind, "base_priority": prio, "text": f"{reason}: {title}",
-                       "reason": reason, "alert": item_id if alert else None}],
-        })
-
-    for pr in raw.get("reviews", []):
-        add(pr["repository"]["nameWithOwner"], pr["number"], pr["title"], pr["url"], pr["updatedAt"],
-            "review-requested", SOON, f"review requested by {(pr.get('author') or {}).get('login')}")
-    kinds = {"mention": "mentioned", "team_mention": "mentioned", "assign": "assigned",
-             "review_requested": "review-requested"}
-    reasons = {"mentioned": "you were mentioned", "assigned": "assigned to you", "review-requested": "review requested"}
-    for note in raw.get("notifications", []):
-        kind = kinds.get(note.get("reason"))
-        match = re.search(r"/(issues|pulls)/(\d+)$", (note.get("subject") or {}).get("url") or "")
-        if not note.get("unread") or not kind or not match:
-            continue
-        repo, is_pr, title = note["repository"]["full_name"], match[1] == "pulls", note["subject"]["title"]
-        if kind != "review-requested" and waiting(f"{repo}#{match[2]}", title)[2]:
-            continue  # You already answered after this came in.
-        url = f"https://github.com/{repo}/{'pull' if is_pr else 'issues'}/{match[2]}"
-        add(repo, int(match[2]), title, url, note.get("updated_at"), kind, SOON, reasons[kind], is_pr=is_pr)
-    for issue in raw.get("issues", []):
-        key = f"{issue['repository']['nameWithOwner']}#{issue['number']}"
-        other, other_by, answered = waiting(key, issue["title"])
-        if other is None or answered:
-            continue  # The recent activity is yours, or a bot's.
-        add(issue["repository"]["nameWithOwner"], issue["number"], issue["title"], issue["url"], issue["updatedAt"],
-            "issue-activity", WAITING, f"{other_by} commented {ago(other)} ago", other, is_pr=False)
-    return units
-
-
 def workspace_claims(units, overrides):
     """issue/PR key -> the workspace unit that handles it: its own PR, references in its PR description,
     or `links` in overrides.toml."""
     claims = {}
     for unit in units:
-        if unit.get("inbox") or unit.get("board"):
+        if unit.get("board"):
             continue
         for ref in (unit.get("pr") or {}).get("refs") or []:
             claims.setdefault(ref, unit)
-    by_label = {u["workspace"]: u for u in units if not u.get("inbox") and not u.get("board")}
+    by_label = {u["workspace"]: u for u in units if not u.get("board")}
     for label, entry in overrides["workspace"].items():
         for ref in entry.get("links", []):
             if label in by_label:
@@ -845,33 +736,6 @@ def workspace_claims(units, overrides):
         if (unit.get("pr") or {}).get("key"):
             claims[unit["pr"]["key"]] = unit
     return claims
-
-
-def load_inbox(cache, units, warnings, overrides, me):
-    """Inbox units; items claimed by a workspace (PR description or `links` override) move onto its card."""
-    workspace_keys = {u["pr"]["key"] for u in units if u.get("pr") and u["pr"].get("key")}
-    claims = workspace_claims(units, overrides)
-    hit, raw = cache.get("inbox", INBOX_TTL)
-    if not hit:
-        try:
-            raw = fetch_inbox(me)
-            cache.put("inbox", raw)
-        except (GhError, ValueError):
-            raw = cache.stale("inbox")
-            warnings.append("inbox: GitHub unavailable" + (", showing the last result" if raw else ""))
-    inbox = []
-    for unit in inbox_units(raw or {}, workspace_keys):
-        key = unit["pr"]["key"]
-        owner = claims.get(key) or claims.get(mirrored_key(unit["pr"]["title"]))
-        if owner is None:
-            inbox.append(unit)
-            continue
-        for item in unit["items"]:
-            owner["items"].append(dict(item, text=f"{key}: {item['text']}", linked=key, url=unit["pr"]["url"]))
-    return inbox
-
-
-# ------------------------------------------------------------- project boards
 
 
 def gh_graphql(query, **variables):
@@ -948,52 +812,27 @@ def fetch_project(cfg):
     return {"title": meta["title"], "url": meta["url"], "owner": owner, "statuses": statuses, "items": items}
 
 
-def project_units(project, cfg, units, claims, me):
-    """Review items join the inbox (or the card of the review worktree); everything else becomes a board unit."""
+def project_units(project, cfg, claims, me):
+    """One board unit per item, or an item on the card of the workspace that handles it. A code review item
+    is keyed by the pull request it is about, so a review worktree of that PR claims it."""
     title = project["title"]
-    blocked = {s.lower() for s in cfg.get("blocked_statuses", ["Blocked"])}
-    by_key = {u["pr"]["key"]: u for u in units if u.get("inbox") and u.get("pr")}
-    new_units = []
+    new_units, seen = [], set()
     for it in project["items"]:
         status = it["status"]
+        key, name, url, kind = it["key"], it["title"], it["url"], "issue" if it["type"] == "Issue" else "pr"
         is_review = (cfg.get("review_value") and it.get("review") == cfg["review_value"]) or (
             it["type"] == "PullRequest" and it.get("author") not in (None, me))
-        if is_review:
-            mirrored = mirrored_key(it["title"])
-            key = mirrored or it["key"]
-            name = re.sub(r"^\[[^\]]+\]\s*", "", it["title"]) if mirrored else it["title"]
-            url = f"https://github.com/{key.split('#')[0]}/pull/{key.split('#')[1]}" if mirrored else it["url"]
-            prio = WAITING if status.lower() in blocked else SOON
-            reason = f"review owed ({title}: {status})"
-            tracker = by_key.get(it["key"]) if mirrored else None
-            item = {"id": f"gh:{key}:review-owed", "kind": "review-owed", "base_priority": prio,
-                    "text": f"{reason}: {name}", "reason": reason, "status": status,
-                    "alert": f"gh:{key}:review-owed" if prio == SOON else None}
-            if key in claims:
-                claims[key]["items"].append(dict(item, base_priority=QUIET, alert=None, linked=key,
-                                                 text=f"{title}: code review {status}"))
-            elif key in by_key:
-                by_key[key]["items"].append(item)
-            else:
-                unit = None
-                unit = {"workspace": key, "workspace_id": None, "inbox": True, "path": None, "machine": None,
-                        "agents": [], "git": None, "tokens": {}, "linked_worktree": False,
-                        "active_at": parse_ts(it["updated"]),
-                        "pr": {"key": key, "number": int(key.split("#")[1]), "title": name, "url": url,
-                               "state": "OPEN", "type": "pr", "ci": {"state": None}},
-                        "items": [item]}
-                by_key[key] = unit
-                new_units.append(unit)
-            target = claims.get(key) or by_key.get(key)
-            if tracker is not None and target is not None and tracker is not target:
-                target["items"] += [dict(i, text=f"{it['key']}: {i['text']}", url=it["url"]) for i in tracker["items"]]
-                tracker["merged_into"] = key
+        if is_review and mirrored_key(name):  # a tracker issue titled after the PR to review
+            key, name, kind = mirrored_key(name), re.sub(r"^\[[^\]]+\]\s*", "", name), "pr"
+            url = f"https://github.com/{key.split('#')[0]}/pull/{key.split('#')[1]}"
+        if key in seen:
             continue
-        key = it["key"]
+        seen.add(key)
         item = {"id": f"gh:{key}:board", "kind": "board", "base_priority": QUIET, "status": status,
-                "text": f"{title} · {status}: {it['title']}", "reason": status, "alert": None}
+                "text": f"{title} · {status}: {'review ' if is_review else ''}{name}", "reason": status, "alert": None}
         if key in claims:
-            claims[key]["items"].append(dict(item, linked=key, url=it["url"], text=f"{title} · {status}: {it['title']}"))
+            claims[key]["items"].append(dict(item, linked=key, text=f"{title}: code review {status}") if is_review
+                                        else dict(item, linked=key, url=url))
             continue
         order = project["statuses"].index(status) if status in project["statuses"] else len(project["statuses"])
         new_units.append({
@@ -1001,8 +840,8 @@ def project_units(project, cfg, units, claims, me):
             "project_owner": project["owner"],
             "collapsed": status in cfg.get("collapsed_statuses", []), "path": None, "machine": None,
             "agents": [], "git": None, "tokens": {}, "linked_worktree": False, "active_at": parse_ts(it["updated"]),
-            "pr": {"key": key, "number": it["number"], "title": it["title"], "url": it["url"], "state": "OPEN",
-                   "type": "issue" if it["type"] == "Issue" else "pr", "ci": {"state": None}},
+            "pr": {"key": key, "number": int(key.split("#")[1]), "title": ("↻ " if is_review else "") + name,
+                   "url": url, "state": "OPEN", "type": kind, "ci": {"state": None}},
             "items": [item]})
     return new_units
 
@@ -1024,7 +863,7 @@ def load_projects(cache, units, warnings, overrides, me, projects):
                 project = cache.stale(key)
                 warnings.append(f"{cfg['owner']}/{cfg['number']}: {error}" + (", showing the last result" if project else ""))
         if project:
-            added += project_units(project, cfg, units + added, claims, me)
+            added += project_units(project, cfg, claims, me)
     return added
 
 
@@ -1036,6 +875,8 @@ BEAN_DONE = ("completed", "scrapped")
 BEAN_CONTAINERS = ("epic", "milestone")
 BEAN_STATES = ("doing", "waiting", "ready", "blocked", "draft")
 BEAN_PRIORITIES = ("critical", "high", "normal", "low", "deferred")
+# The bean a workspace closed last still says what it is about, as long as nothing much happened there since.
+BEAN_CLOSED_KEPT = 12 * 3600
 
 
 def beans_env(cfg):
@@ -1064,7 +905,7 @@ def fetch_beans(cfg):
 
 def unit_keys(unit):
     """Names a bean tag can match: workspace label, repository names, checkout directory."""
-    if unit.get("inbox") or unit.get("board"):
+    if unit.get("board"):
         key = (unit.get("pr") or {}).get("key") or ""
         return {key.split("#")[0].split("/")[-1]} if "/" in key else set()
     git = unit.get("git") or {}
@@ -1079,8 +920,8 @@ def bean_project_tags(beans):
 
 
 def bean_units(beans, cfg, units, overrides):
-    """Beans that need you become inbox units (or items on the workspace they clearly belong to); the other
-    open beans become board units, one section per project."""
+    """Open beans become board units, grouped by project. A bean that needs you (a decision, or critical and
+    ready) is an item on the workspace it clearly belongs to, or else leads its project in the section."""
     by_id = {b["id"]: b for b in beans}
     ids = sorted(by_id)
     prefix = ids[0].rsplit("-", 1)[0] + "-" if ids and "-" in ids[0] else ""
@@ -1118,7 +959,7 @@ def bean_units(beans, cfg, units, overrides):
             return "waiting" if set(bean["tags"]) & set(cfg.get("waiting_tags") or []) else "doing"
         return "blocked" if is_blocked(bean) else "ready"
 
-    local = [u for u in units if not u.get("inbox") and not u.get("board") and not u.get("machine")]
+    local = [u for u in units if not u.get("board") and not u.get("machine")]
     claimed_tags = {u["workspace"]: set((overrides["workspace"].get(u["workspace"]) or {}).get("beans") or [])
                     for u in local}
 
@@ -1139,10 +980,14 @@ def bean_units(beans, cfg, units, overrides):
                 return candidates[0] if len(candidates) == 1 else None
         return None
 
-    new_units, summaries = [], {}
+    new_units, summaries, closed = [], {}, {}
     for bean in beans:
-        if (bean["type"] in BEAN_CONTAINERS or bean["status"] in BEAN_DONE
-                or bean.get("implicitStatus") in BEAN_DONE):
+        if bean["type"] in BEAN_CONTAINERS:
+            continue
+        if bean["status"] in BEAN_DONE or bean.get("implicitStatus") in BEAN_DONE:
+            owner, updated = owner_of(bean, project_of(bean)), parse_ts(bean["updatedAt"]) or 0
+            if owner is not None and updated > closed.get(id(owner), (None, 0))[1]:
+                closed[id(owner)] = (owner, updated, bean)
             continue
         state, project = state_of(bean), project_of(bean)
         short = bean["id"][len(prefix):]
@@ -1161,14 +1006,19 @@ def bean_units(beans, cfg, units, overrides):
             item = {"id": f"bean:{bean['id']}:{kind}", "kind": f"bean-{kind}", "base_priority": SOON,
                     "status": state, "alert": f"bean:{bean['id']}:{kind}"}
             if owner is not None:
-                owner["items"].append(dict(item, text=f"{reason}: {bean['title']} ({short})", linked=bean["id"]))
+                owner["items"].append(dict(item, text=f"{reason}: {bean['title']} ({short})", linked=bean["id"],
+                                           bean={"id": short, "title": bean["title"]}))
             else:
-                new_units.append(dict(base, inbox=True, items=[dict(
-                    item, text=f"{reason}: {bean['title']}", reason=f"{reason} · {project}")]))
+                new_units.append(dict(
+                    base, board=True, project="Beans", group=project, collapsed=False, status_rank=-1,
+                    pr=dict(base["pr"], title=("? " if kind == "decision" else "! ") + bean["title"]),
+                    items=[dict(item, text=f"{reason}: {bean['title']}", reason=f"{reason} · {project}")]))
             continue
         if owner is not None:
             counts = summaries.setdefault(id(owner), (owner, {}))[1]
             counts[state] = counts.get(state, 0) + 1
+            owner.setdefault("beans", []).append({"id": bean["id"], "short": short, "title": bean["title"],
+                                                  "state": state, "updated": parse_ts(bean["updatedAt"])})
         priority = bean["priority"] if bean["priority"] in BEAN_PRIORITIES else "normal"
         marker = "↑ " if priority in ("critical", "high") else ""
         new_units.append(dict(
@@ -1177,6 +1027,13 @@ def bean_units(beans, cfg, units, overrides):
             pr=dict(base["pr"], title=marker + bean["title"]),
             items=[{"id": f"bean:{bean['id']}:open", "kind": "bean", "base_priority": QUIET, "status": state,
                     "text": f"{project} · {state}: {bean['title']}", "reason": state, "alert": None}]))
+    for owner, updated, bean in closed.values():
+        if updated >= (owner.get("active_at") or 0) - BEAN_CLOSED_KEPT:
+            owner.setdefault("beans", []).append({"id": bean["id"], "short": bean["id"][len(prefix):],
+                                                  "title": bean["title"], "state": "done", "updated": updated})
+    for unit in local:
+        if unit.get("beans"):
+            unit["beans"].sort(key=lambda b: ((*BEAN_STATES, "done").index(b["state"]), -(b["updated"] or 0)))
     for owner, counts in summaries.values():
         text = ", ".join(f"{counts[state]} {state}" for state in BEAN_STATES if counts.get(state))
         owner["items"].append({"id": f"ws:{owner['workspace']}:beans", "kind": "beans", "base_priority": QUIET,
@@ -1399,13 +1256,75 @@ def in_board(unit):
     return bool(unit.get("board")) and unit["priority"] != PARKED and bool(visible_items(unit))
 
 
-def in_inbox(unit):
-    """Open inbox items; parked ones show under PARKED, dismissed ones (done) nowhere."""
-    return bool(unit.get("inbox")) and unit["priority"] not in (PARKED, QUIET)
-
-
 def on_board(unit):
-    return (not unit.get("inbox") and not unit.get("board")) or unit["priority"] == PARKED
+    return not unit.get("board") or unit["priority"] == PARKED
+
+
+# ---------------------------------------------------------------------- focus
+
+
+def pomodoro():
+    """bin/orch-pomo as a module: the pomodoro block and its focus workspaces."""
+    import importlib.machinery
+    import importlib.util
+
+    if "orch_pomo" not in sys.modules:
+        loader = importlib.machinery.SourceFileLoader("orch_pomo", str(Path(__file__).resolve().parent / "orch-pomo"))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader("orch_pomo", loader))
+        sys.modules["orch_pomo"] = module
+        loader.exec_module(module)
+    return sys.modules["orch_pomo"]
+
+
+def focusing(block):
+    return bool(block) and block["phase"] == "focus"
+
+
+def focus_units(units, block):
+    """The units a running focus phase is about, in board order."""
+    return [u for u in units if not u.get("board") and u["workspace"] in block["focus"]] if focusing(block) else []
+
+
+# The tab bar has room for a few words: what to do about these kinds, in place of the board's sentence.
+BAR_BRIEF = {"agent-blocked": "agent waiting", "agent-done": "agent done", "bean-decision": "decide",
+             "bean-critical": "critical"}
+
+
+def attached_bean(unit, item=None):
+    """The bean to name next to a workspace: the one the item is about; or else the one the workspace touched
+    last, among those in progress and the one it closed last; or else its only open bean."""
+    if item and item.get("bean"):
+        return item["bean"]
+    beans = unit.get("beans") or []
+    current = [b for b in beans if b["state"] in ("doing", "waiting", "done")]
+    pick = max(current, key=lambda b: b["updated"] or 0) if current else None
+    if pick is None and len(beans) == 1 and beans[0]["state"] != "draft":
+        pick = beans[0]
+    return {"id": pick["short"], "title": pick["title"]} if pick else None
+
+
+def write_bar(units, reserve=None):
+    """state/bar.json for the tab bar (bin/orch-pomo bar): the workspaces that need you, in board order, each
+    with the bean it is about; the bean of every other workspace that has one, for the focus labels; and the
+    bar_reserve setting, which orch-pomo cannot read itself on an old Python."""
+    waiting, beans = [], {}
+    for unit in units:
+        if unit.get("board"):
+            continue
+        bean = attached_bean(unit)
+        if bean:
+            beans.setdefault(unit["workspace"], bean)
+        items = visible_items(unit)
+        if unit["priority"] > SOON or not items:
+            continue
+        waiting.append({"workspace": unit["workspace"], "workspace_id": unit["workspace_id"],
+                        "local": not unit.get("machine"), "priority": unit["priority"],
+                        "text": BAR_BRIEF.get(items[0]["kind"]) or board_text(unit, items[0]),
+                        "bean": attached_bean(unit, items[0]),
+                        "agent": any(i["state"] == "active" and i["kind"] in WAITING_ON_YOU for i in unit["items"])})
+    running = sum(1 for u in units if not u.get("board") and u["priority"] == RUNNING)
+    write_json(BAR_FILE, {"generated": time.time(), "running": running, "reserve": reserve, "next": waiting,
+                          "beans": beans})
 
 
 # --------------------------------------------------------------------- output
@@ -1427,9 +1346,8 @@ KIND_ICONS = {
     "feedback": ("✎", "cyan"), "unresolved-threads": ("✎", "comment"), "discussion": ("✎", "comment"),
     "rereview": ("↻", "cyan"), "review-requested": ("↻", "orange"), "reviewing": ("·", "comment"),
     "pr-merged": ("⊕", "purple"), "pr-closed": ("⊘", "comment"), "unpushed": ("↑", "orange"),
-    "stale-changes": ("±", "orange"), "mentioned": ("@", "pink"), "assigned": ("◆", "pink"),
-    "issue-activity": ("✎", "comment"), "merge-queued": ("↠", "cyan"), "dequeued": ("✗", "red"),
-    "merge-queue-failed": ("✗", "red"), "review-owed": ("↻", "orange"), "board": ("▦", "comment"),
+    "stale-changes": ("±", "orange"), "merge-queued": ("↠", "cyan"), "dequeued": ("✗", "red"),
+    "merge-queue-failed": ("✗", "red"), "board": ("▦", "comment"),
     "bean-decision": ("?", "orange"), "bean-critical": ("!", "red"), "bean": ("•", "comment"),
     "beans": ("•", "green"),
 }
@@ -1483,7 +1401,7 @@ def card(unit, width, color):
     lines = [f"{bar}{paint(name, bold=True)}{' ' * (width - len(name) - len(age) - 2)}{paint(age, 'comment')}"]
 
     meta = []
-    url = pr.get("url") if pr and not unit.get("inbox") else None
+    url = pr.get("url") if pr else None
     if url:
         icon, ci_color = CI_ICONS.get(pr["ci"]["state"], ("", None))
         state = ("draft" if pr.get("draft") else "queued" if pr.get("merge_queue")
@@ -1530,24 +1448,6 @@ def card(unit, width, color):
             icon, icon_color = KIND_ICONS.get(f"agent-{agent['status']}", ("○", "comment"))
             text = clip(agent["title"], width - 8)
             lines.append(f"{bar}    {paint(icon, icon_color)} {paint(text, 'comment' if status == 'idle' else None)}")
-    return lines
-
-
-def inbox_card(unit, width):
-    bar = paint("▌", "pink")
-    items = visible_items(unit)
-    icon, icon_color = KIND_ICONS.get(items[0]["kind"], ("◆", "pink")) if items else ("◆", "pink")
-    age = ago(unit.get("active_at"))
-    name = clip(unit["pr"]["key"], width - len(age) - 6)
-    lines = [f"{bar}{paint(icon, icon_color, bold=True)} {paint(link(name, unit['pr'].get('url')), bold=True)}"
-             f"{' ' * max(width - len(name) - len(age) - 4, 1)}{paint(age, 'comment')}",
-             f"{bar}  {clip(unit['pr'].get('title') or '', width - 4)}"]
-    if unit["pr"].get("url"):
-        lines.append(url_line(bar, unit["pr"]["url"], width))
-    for item in items:
-        lines.append(f"{bar}  {paint(clip(item.get('reason') or item['text'], width - 4), 'comment')}")
-    for note in unit.get("notes", []):
-        lines.append(f"{bar}  {paint('»', 'pink')} {paint(clip(note, width - 6), 'comment', italic=True)}")
     return lines
 
 
@@ -1637,37 +1537,56 @@ def rule(name, count, color, width):
             + paint(tail, color) + paint("──", color))
 
 
-def render_text(units, width, warnings=()):
+def render_text(units, width, warnings=(), block=None):
+    """The board. During the focus phase of a pomodoro block it shows the focus workspaces and only counts
+    the rest, so it is not a menu of other things to do."""
     width = max(min(width, 100), 36)
     color = sys.stdout.isatty() or bool(os.environ.get("ORCH_COLOR"))
-    inbox = [u for u in units if in_inbox(u)]
     beans = [u for u in units if in_board(u) and u.get("bean")]
     boards = [u for u in units if in_board(u) and not u.get("bean")]
-    board = [u for u in units if on_board(u)]
+    focused = focus_units(units, block)
+    board = [u for u in units if on_board(u) and not any(u is f for f in focused)]
     counts = {prio: sum(1 for u in board if u["priority"] == prio) for prio in PRIO_NAMES}
 
     def chip(prio):
         return paint("●", PRIO_COLORS[prio]) + " " + paint(f"{counts[prio]} {PRIO_NAMES[prio].lower()}",
                                                           None if counts[prio] else "comment")
 
-    chips = [chip(NOW), chip(SOON),
-             paint("◆", "pink") + " " + paint(f"{len(inbox)} inbox", None if inbox else "comment"),
-             *([paint("•", "green") + " " + paint(f"{len(beans)} beans")] if beans else []),
-             *([paint("▦", "purple") + " " + paint(f"{len(boards)} board")] if boards else []),
-             chip(RUNNING), chip(WAITING), chip(CLEANUP),
-             paint(f"○ {counts[PARKED]} parked · {counts[QUIET]} quiet", "comment")]
-    lines, row = [], " "
-    for piece in chips:
-        if vlen(row) + vlen(piece) + 2 > width:
-            lines.append(row.rstrip())
-            row = " "
-        row += piece + "  "
-    lines += [row.rstrip(), ""]
-    for warning in warnings:
-        lines += [paint(part, "orange") for part in textwrap.wrap(warning, width - 2, initial_indent="! ",
-                                                                   subsequent_indent="  ")]
-    if warnings:
-        lines.append("")
+    def chip_rows(chips):
+        rows, row = [], " "
+        for piece in chips:
+            if vlen(row) + vlen(piece) + 2 > width:
+                rows.append(row.rstrip())
+                row = " "
+            row += piece + "  "
+        return rows + [row.rstrip(), ""]
+
+    def warning_lines():
+        wrapped = [paint(part, "orange") for warning in warnings
+                   for part in textwrap.wrap(warning, width - 2, initial_indent="! ", subsequent_indent="  ")]
+        return wrapped + ([""] if wrapped else [])
+
+    lines = []
+    if block:
+        dot = paint("●", "pink") if focusing(block) else paint("○", "green")
+        lines += [f" {dot} {paint(pomodoro().describe(block), bold=True)}", ""]
+    if focused:
+        lines.append(rule("FOCUS", len(focused), "pink", width))
+        for u in focused:
+            lines.extend(card(u, width, PRIO_COLORS[u["priority"]]) + [""])
+        held = (NOW, SOON, RUNNING, WAITING, CLEANUP)
+        until = datetime.fromtimestamp(block["ends"]).strftime("%H:%M")
+        lines.append(rule(f"HELD UNTIL {until}", sum(counts[prio] for prio in held), "comment", width))
+        lines += chip_rows([chip(prio) for prio in held]) + warning_lines()
+        text = "\n".join(lines).rstrip() + "\n"
+        return text if color else ANSI.sub("", text)
+
+    lines += chip_rows([chip(NOW), chip(SOON),
+                        *([paint("•", "green") + " " + paint(f"{len(beans)} beans")] if beans else []),
+                        *([paint("▦", "purple") + " " + paint(f"{len(boards)} board")] if boards else []),
+                        chip(RUNNING), chip(WAITING), chip(CLEANUP),
+                        paint(f"○ {counts[PARKED]} parked · {counts[QUIET]} quiet", "comment")])
+    lines += warning_lines()
 
     def section(prio):
         group = [u for u in board if u["priority"] == prio]
@@ -1678,14 +1597,10 @@ def render_text(units, width, warnings=()):
 
     section(NOW)
     section(SOON)
-    if inbox:
-        lines.append(rule("INBOX", len(inbox), "pink", width))
-        for u in inbox:
-            lines.extend(inbox_card(u, width) + [""])
     for prio in (RUNNING, WAITING, CLEANUP):
         section(prio)
-    lines.extend(bean_section([u for u in units if in_board(u) and u.get("bean")], width))
-    lines.extend(board_sections([u for u in units if in_board(u) and not u.get("bean")], width))
+    lines.extend(bean_section(beans, width))
+    lines.extend(board_sections(boards, width))
     section(PARKED)
     quiet = [u for u in board if u["priority"] == QUIET]
     if quiet:
@@ -1708,7 +1623,7 @@ def render_text(units, width, warnings=()):
 def sidebar_tokens(units):
     by_ws = {}
     for u in units:
-        if u.get("machine") or u.get("inbox") or u.get("board"):
+        if u.get("machine") or u.get("board"):
             continue
         tokens = by_ws.setdefault(u["workspace_id"], {})
         pr = u.get("pr")
@@ -1755,7 +1670,7 @@ def restore_kinds(units):
     """Workspace metadata is lost on a Herdr server restart; put the r/b/f tag back where it can be inferred."""
     done = set()
     for u in units:
-        if (u.get("machine") or u.get("inbox") or u.get("board") or u["workspace_id"] in done or "kind" in u["tokens"]
+        if (u.get("machine") or u.get("board") or u["workspace_id"] in done or "kind" in u["tokens"]
                 or not u["linked_worktree"] or not u["path"]):
             continue
         done.add(u["workspace_id"])
@@ -1769,14 +1684,17 @@ def restore_kinds(units):
                  "--token", f"kind={kind}"])
 
 
-def notify(units):
-    """Notify once per new alert, and when running CI turns green; parked and snoozed items stay silent."""
-    previous, previous_running = None, {}
+def notify(units, block=None):
+    """Notify once per new alert, and when running CI turns green; parked and snoozed items stay silent.
+    During the focus phase of a pomodoro block only its workspaces get through: the rest is held, and
+    announced in one notification when the phase is over."""
+    previous, previous_running, was_holding = None, {}, False
     if STATE_FILE.exists():
         try:
             state = json.loads(STATE_FILE.read_text())
             if state.get("version") == 2:
                 previous, previous_running = set(state["alerts"]), state.get("running", {})
+                was_holding = bool(state.get("held"))
         except (ValueError, KeyError):
             previous = None
     current, running = {}, {}
@@ -1788,17 +1706,38 @@ def notify(units):
                 current[item["alert"]] = (u["workspace"], item_text(item), item["kind"])
             if item["kind"] == "ci-running":
                 running[item["id"]] = u["workspace"]
-    write_json(STATE_FILE, {"version": 2, "updated": time.time(), "alerts": sorted(current), "running": running})
-    if previous is None:
-        return  # First run (or old state format) only seeds the state.
-    messages = [(workspace, text, "done" if kind == "pr-merged" else "request")
-                for key, (workspace, text, kind) in current.items() if key not in previous]
+
+    def hold(workspace):
+        return focusing(block) and workspace not in block["focus"]
+
+    messages, held = [], []
+    for key, (workspace, text, kind) in current.items():
+        if previous is None or key in previous:
+            continue
+        if hold(workspace):
+            held.append(key)  # Not recorded as seen, so it is new again once the focus phase is over.
+        else:
+            messages.append((workspace, text, "done" if kind == "pr-merged" else "request"))
     by_label = {u["workspace"]: u for u in units}
     for item_id, workspace in previous_running.items():
         unit = by_label.get(workspace)
         pr = (unit or {}).get("pr") or {}
-        if item_id not in running and unit and unit["priority"] != PARKED and pr.get("ci", {}).get("state") == "pass":
+        if item_id in running or not unit or unit["priority"] == PARKED or pr.get("ci", {}).get("state") != "pass":
+            continue
+        if hold(workspace):
+            running[item_id] = workspace  # Still counts as running, so the green CI is reported afterwards.
+            held.append(item_id)
+        else:
             messages.append((workspace, f"CI passed on #{pr['number']}", "done"))
+    write_json(STATE_FILE, {"version": 2, "updated": time.time(), "alerts": sorted(set(current) - set(held)),
+                            "running": running, "held": sorted(held)})
+    if previous is None:
+        return  # First run (or old state format) only seeds the state.
+    if was_holding and not focusing(block) and len(messages) > 1:
+        body = "; ".join(f"{workspace}: {text}" for workspace, text, _ in messages)
+        run(["herdr", "notification", "show", f"{len(messages)} things came in while you focused",
+             "--body", clip(body, 400), "--sound", "request"])
+        return
     for workspace, text, sound in messages[:5]:
         run(["herdr", "notification", "show", workspace, "--body", text, "--sound", sound])
 
@@ -1817,7 +1756,7 @@ def write_items(units, warnings):
     """Raw items (before overrides) with the unit context overrides and TODO.md need."""
     write_json(ITEMS_FILE, {"generated": time.time(), "warnings": warnings, "units": [{
         "workspace": u["workspace"], "workspace_id": u["workspace_id"], "machine": u.get("machine"),
-        "machine_id": u.get("machine_id"), "inbox": bool(u.get("inbox")), "board": bool(u.get("board")),
+        "machine_id": u.get("machine_id"), "board": bool(u.get("board")),
         "project": u.get("project"), "status_rank": u.get("status_rank"), "collapsed": u.get("collapsed"),
         "project_owner": u.get("project_owner"), "path": u["path"], "active_at": u.get("active_at"),
         "bean": bool(u.get("bean")), "short": u.get("short"), "group": u.get("group"),
@@ -1830,8 +1769,8 @@ def write_items(units, warnings):
     } for u in units]})
 
 
-TODO_SECTIONS = (("Now", (NOW,)), ("Soon", (SOON,)), ("Inbox", ()), ("Running", (RUNNING,)),
-                 ("Waiting", (WAITING,)), ("Cleanup", (CLEANUP,)), ("Board", ()), ("Parked", (PARKED,)))
+TODO_SECTIONS = (("Now", (NOW,)), ("Soon", (SOON,)), ("Running", (RUNNING,)), ("Waiting", (WAITING,)),
+                 ("Cleanup", (CLEANUP,)), ("Board", ()), ("Parked", (PARKED,)))
 TODO_HEADINGS = {name for name, _ in TODO_SECTIONS} | {"Notes", "Done"}
 DONE_KEEP = 20
 
@@ -1861,9 +1800,7 @@ def todo_lines(units):
     for unit in units:
         noted = False
         for item in visible_items(unit):
-            if in_inbox(unit):
-                section = "Inbox"
-            elif in_board(unit):
+            if in_board(unit):
                 section = "Board"
             else:
                 section = next((name for name, prios in TODO_SECTIONS if item["priority"] in prios), None)
@@ -1871,7 +1808,7 @@ def todo_lines(units):
                 continue
             line = f"- [{unit['workspace']}] {item_text(item)}"
             pr = unit.get("pr") or {}
-            if pr.get("url") and (unit.get("inbox") or unit.get("board") or f"#{pr['number']}" in item["text"]):
+            if pr.get("url") and (unit.get("board") or f"#{pr['number']}" in item["text"]):
                 line += f" ({pr['url']})"
             listed[item["id"]] = f"[{unit['workspace']}] {item['text']}"
             lines[section].append(f"{line} <!-- {item['id']} -->")
@@ -2043,6 +1980,9 @@ def write_what_moved():
     text = path.read_text() if path.exists() else f"# Briefing · {datetime.now():%A %Y-%m-%d}\n"
     start_of_day = datetime.combine(date.today(), datetime.min.time()).timestamp()
     section = [MOVED_HEADING, "", f"_As of {datetime.now():%H:%M}._", ""] + moved_lines(history_since(start_of_day))
+    focus = pomodoro().day_lines(date.today())
+    if focus:
+        section += ["### Focus blocks", ""] + focus + [""]
     body = "\n".join(section).rstrip() + "\n"
     if MOVED_HEADING in text:
         head, rest = text.split(MOVED_HEADING, 1)
@@ -2135,7 +2075,6 @@ def main():
     parser.add_argument("--workspace", help="only workspaces whose label contains this text")
     parser.add_argument("--width", type=int, default=int(os.environ.get("COLUMNS", "120")))
     parser.add_argument("--local", action="store_true", help="skip remote Herdr machines")
-    parser.add_argument("--no-inbox", action="store_true", help="skip the GitHub inbox")
     parser.add_argument("--cached", action="store_true", help="reuse cached GitHub and remote data of any age")
     parser.add_argument("--max-age", type=int, help="refetch cached GitHub and remote data older than this (s)")
     parser.add_argument("--todo", action="store_true",
@@ -2185,23 +2124,24 @@ def main():
         units = list(pool.map(lambda u: enrich_github(u, me, cache), units))
     units = attach_remotes(units)
     overrides, override_warnings = load_overrides()
-    if not args.workspace and not args.no_inbox:
-        units += load_inbox(cache, units, warnings, overrides, me)
+    if not args.workspace:
         units += load_projects(cache, units, warnings, overrides, me, config.get("projects") or [])
-        units = [u for u in units if not u.get("merged_into")]
         units += load_beans(units, warnings, overrides, config["beans"])
 
     full = not args.workspace and not args.local
     if full:
         write_items(units, warnings)
     warnings += override_warnings + rank(units, overrides, partial=not full)
+    block = pomodoro().current()
+    if full:
+        write_bar(units, config["bar_reserve"])
 
     if args.sidebar and full:
         report_sidebar(units, args.ttl * 1000)
     if args.kind:
         restore_kinds(units)
     if args.notify and full:
-        notify(units)
+        notify(units, block)
     if args.refresh_todo and full:
         render_todo(quiet=True)
     cache.save()
@@ -2210,10 +2150,10 @@ def main():
         if args.what_moved:
             write_what_moved()
     elif args.json:
-        print(json.dumps({"generated": time.time(), "me": me, "warnings": warnings, "units": units},
-                         indent=1, default=str))
+        print(json.dumps({"generated": time.time(), "me": me, "warnings": warnings, "pomodoro": block,
+                          "units": units}, indent=1, default=str))
     else:
-        sys.stdout.write(render_text(units, args.width, warnings))
+        sys.stdout.write(render_text(units, args.width, warnings, block if full else None))
 
 
 if __name__ == "__main__":

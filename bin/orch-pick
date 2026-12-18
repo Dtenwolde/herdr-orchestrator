@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Triage popup over the orchestrator board (Herdr prefix+t).
 
-enter   jump to the workspace (inbox items: open the link, beans: show the bean)
+enter   jump to the workspace (board items: open the link, beans: show the bean)
 ctrl-o  open the PR or issue in the browser
 ctrl-p  park / unpark
 ctrl-s  snooze (pick how long)
@@ -41,21 +41,19 @@ def load_units():
     units = json.loads(hs.ITEMS_FILE.read_text())["units"]
     overrides, _ = hs.load_overrides()
     hs.rank(units, overrides)
-    return [u for u in units if not ((u.get("inbox") and u["priority"] == hs.QUIET)
-                                     or (u.get("board") and not hs.visible_items(u)))], overrides
+    return [u for u in units if not (u.get("board") and not hs.visible_items(u))], overrides
 
 
 def target(unit):
     """The overrides.toml table an action on this line edits."""
-    if unit.get("inbox") or unit.get("board"):
+    if unit.get("board"):
         return "pr", unit["pr"]["key"]
     return "workspace", unit["workspace"]
 
 
 def line(index, unit):
-    prio = ("INBOX" if hs.in_inbox(unit) else ("BEANS" if unit.get("bean") else "BOARD") if hs.in_board(unit)
-            else hs.PRIO_NAMES[unit["priority"]])
-    color = {"INBOX": "pink", "BOARD": "purple", "BEANS": "green"}.get(prio) or hs.PRIO_COLORS[unit["priority"]]
+    prio = ("BEANS" if unit.get("bean") else "BOARD") if hs.in_board(unit) else hs.PRIO_NAMES[unit["priority"]]
+    color = {"BOARD": "purple", "BEANS": "green"}.get(prio) or hs.PRIO_COLORS[unit["priority"]]
     items = hs.visible_items(unit)
     top = items[0] if items else None
     icon, icon_color = hs.KIND_ICONS.get(top["kind"], ("-", "comment")) if top else (" ", None)
@@ -142,7 +140,7 @@ def file_bean(unit, title):
 
 def default_title(unit):
     pr = unit.get("pr") or {}
-    if unit.get("inbox") or unit.get("board"):
+    if unit.get("board"):
         return pr.get("title") or unit["workspace"]
     items = hs.visible_items(unit)
     return f"{unit['workspace']}: {hs.board_text(unit, items[0])}" if items else unit["workspace"]
@@ -177,7 +175,7 @@ def act(key, unit):
         subprocess.run(f"beans show {hs.shlex.quote(name)} | less -R", shell=True,
                        env=dict(hs.beans_env(BEANS), CLICOLOR_FORCE="1"))
         return ""
-    if key == "ctrl-o" or (not key and (unit.get("inbox") or unit.get("board"))):
+    if key == "ctrl-o" or (not key and unit.get("board")):
         if url:
             webbrowser.open(url)
         return None

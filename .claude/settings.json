@@ -3,6 +3,8 @@
     "allow": [
       "Bash(bin/herdr-status:*)",
       "Bash(./bin/herdr-status:*)",
+      "Bash(bin/orch-pomo:*)",
+      "Bash(./bin/orch-pomo:*)",
       "Bash(herdr agent list:*)",
       "Bash(herdr agent get:*)",
       "Bash(herdr agent read:*)",

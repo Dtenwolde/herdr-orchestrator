@@ -6,8 +6,11 @@ ticks every ORCH_INTERVAL seconds (default 60) to refetch whatever has expired i
 refetches everything when you press enter. On weekdays it writes the briefing at ORCH_BRIEFING_AT
 (default 09:00) or when you open the orchestrator workspace, whichever comes first, asks the
 orchestrator session to fill in its focus list, and adds What moved today at ORCH_WHAT_MOVED_AT
-(default 18:00).
+(default 18:00). It also follows the pomodoro block of bin/orch-pomo: it redraws when a block starts,
+changes or ends, and announces the end of a focus phase and of its break.
 """
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -26,6 +29,18 @@ STATUS = HERE / "herdr-status"
 BRIEFINGS = ROOT / "briefings"
 WATCH_STATE = ROOT / "state" / "watch.json"
 OVERRIDES = ROOT / "state" / "overrides.toml"
+
+
+def sibling(name):
+    """Another script in bin/ as a module."""
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(HERE / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.modules[loader.name] = module
+    loader.exec_module(module)
+    return module
+
+
+POMO = sibling("orch-pomo")
 
 
 def settings():
@@ -204,6 +219,7 @@ class Watch:
         self.note = ""
         self.overrides_mtime = self.mtime(OVERRIDES)
         self.beans_stamp = beans_stamp(BEANS_DIR)
+        self.block = self.block_view()
         self.board = None
         self.board_info = ""
         self.held = False
@@ -314,6 +330,34 @@ class Watch:
         self.save_state(what_moved=today)
         self.note = "What moved today added to today's briefing"
 
+    # ------------------------------------------------------------- pomodoro
+
+    @staticmethod
+    def block_view():
+        """What the board shows of the pomodoro block: its phase, which block it is, its lengths and the focus."""
+        state = POMO.load()
+        phase = POMO.phase(state)[0]
+        return (phase, state["start"], state["focus_s"], state["break_s"], tuple(state.get("focus") or [])) if phase else None
+
+    def pomodoro(self):
+        """Announce the end of a focus phase and of its break; redraw when the block starts, changes or ends."""
+        POMO.settle()
+        view = self.block_view()
+        if view == self.block:
+            return
+        before, self.block = self.block, view
+        turn = (before[0], view[0]) if before and view and before[1] == view[1] else None
+        if turn == ("focus", "break"):
+            self.announce("Pomodoro done", f"Break until {datetime.fromtimestamp(sum(view[1:4])):%H:%M}", "done")
+        elif turn == ("break", "over"):
+            self.announce("Break over", "Pick what the next block is about", "request")
+        self.last_event = f"pomodoro {view[0] if view else 'off'} {datetime.now():%H:%M:%S}"
+        self.pending_event_at = self.pending_event_at or time.time() + 0.3
+
+    @staticmethod
+    def announce(title, body, sound):
+        subprocess.run(["herdr", "notification", "show", title, "--body", body, "--sound", sound], capture_output=True)
+
     # ----------------------------------------------------------------- loop
 
     def run(self):
@@ -334,6 +378,7 @@ class Watch:
                 self.beans_stamp = stamp
                 self.last_event = f"beans changed {datetime.now():%H:%M:%S}"
                 self.pending_event_at = self.pending_event_at or time.time() + DEBOUNCE
+            self.pomodoro()
 
             if sys.stdin in ready:
                 sys.stdin.readline()

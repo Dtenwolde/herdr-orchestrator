@@ -6,7 +6,9 @@ description: Brief the user on every Herdr workspace ranked by what needs their 
 ## Briefing
 
 1. Run `bin/herdr-status --json`. This refreshes `state/items.json` and applies `state/overrides.toml`.
-   Report any `warnings` (unreachable machines, override typos) first.
+   Report any `warnings` (unreachable machines, override typos) first. If `pomodoro` is in its
+   `focus` phase, brief on the focus workspaces only and give the rest as a count held until the
+   phase ends (see Focus in CLAUDE.md).
 2. For every NOW and SOON item, check the reason before reporting it:
    - CI failing: `gh pr checks <n> --repo <owner/repo>`, then `gh run view <id> --log-failed` for the
      first failing job; name the job and the first real error line.
@@ -32,6 +34,7 @@ When the user says to park, snooze, annotate or stop flagging something, edit `s
   `note = "..."`. Convert relative dates ("until Monday") to an absolute date and say which one.
 - Remove an entry when the user unparks something; drop expired snoozes when you see them.
 - "X is related to / handled in workspace Y": add the issue to `links` of `[workspace."Y"]`.
-- "I already did X" for an inbox item: `done = <today>` on its key, so new activity resurfaces it.
+- "I already did X": `done = <today>` on its key (the workspace label, or the PR/issue key of a
+  board item), so new activity resurfaces it.
 
 Stay read-only towards the workspaces (see CLAUDE.md): suggest prompts for other sessions, never send them.

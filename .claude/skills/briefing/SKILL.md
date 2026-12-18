@@ -6,7 +6,7 @@ description: Fill in the Focus today section of today's briefing file. The board
 1. Find today's newest briefing: `ls -t briefings/$(date +%F)*.md | head -1`. If there is none, run
    `bin/herdr-status --briefing --cached` to write it.
 2. Read it. Its Since and Open sections come from the board; do not change them.
-3. Run `bin/herdr-status --json --cached` and check the NOW, SOON and INBOX items the way the status
+3. Run `bin/herdr-status --json --cached` and check the NOW and SOON items the way the status
    skill does (failing job and first error line, who asked for what, what a finished session needs).
    Read the user's Notes in `TODO.md` and the notes in `state/overrides.toml` for context.
 4. Replace the placeholder under `## Focus today` with 3 to 7 bullets, most important first:

@@ -7,9 +7,9 @@
 #   snooze_until = 2026-11-10  PARKED until that day starts (local); a datetime or ISO string works too
 #   ignore_question = true     drop "agent ended with a question" items
 #   note = "..."               shown on the board and in TODO.md
-#   links = ["owner/repo#n"]   (workspace) issues/PRs it handles: their inbox activity shows on its card
+#   links = ["owner/repo#n"]   (workspace) issues/PRs it handles: their project board items show on its card
 #   beans = ["tag"]            (workspace) beans with one of these tags belong to it
-#   done = true                (inbox item) dismiss it; done = 2026-11-05 brings it back on newer activity
+#   done = true                dismiss what is listed for it; done = 2026-11-05 brings it back on newer activity
 #
 #
 # Examples:

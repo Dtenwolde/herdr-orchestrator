@@ -26,15 +26,14 @@ lives in `CLAUDE.local.md` when the user has one.
   `ws:<label>:<kind>`), a `base_priority`, and after overrides a `priority` and `state`
   (`active`, `parked`, `snoozed`, `ignored`). Full runs save the raw items to `state/items.json`.
 - `state/overrides.toml` — the user's levers per workspace or PR/issue: `parked`, `snooze_until`,
-  `ignore_question`, `note`, `links` (issues a workspace handles) and `done` (dismiss an inbox item;
-  a date brings it back on newer activity). Parked and snoozed items rank as PARKED and never notify.
-- Inbox: review requests, unread mentions/assignments and assigned issues where someone else
-  commented after the user. Items a workspace claims (its PR description, or `links`) show on that
-  workspace's card instead. Inbox units have `inbox: true` and ids `gh:<owner/repo>#<n>:<kind>`.
+  `ignore_question`, `note`, `links` (issues a workspace handles) and `done` (dismiss what is listed
+  for it; a date brings it back on newer activity). Parked and snoozed items rank as PARKED and
+  never notify.
 - Priorities: NOW, SOON, RUNNING (CI running, agents working), WAITING, CLEANUP, QUIET, PARKED.
-- Project boards (`[[projects]]` in `orchestrator.toml`): review items become inbox units with kind
-  `review-owed` (keyed by the PR a tracker issue mirrors); other items are units with `board: true`,
-  `project` and a `status`, shown in their own section. Items a workspace claims sit on its card.
+- Project boards (`[[projects]]` in `orchestrator.toml`): items are units with `board: true`,
+  `project` and a `status`, shown in their own section with ids `gh:<owner/repo>#<n>:board`. A code
+  review item is keyed by the PR it is about and marked ↻. Items a workspace claims (its own PR, its
+  PR description, or `links`) sit on its card instead.
 - GitHub and remote data are cached in `state/cache.json` (90 s while CI runs, 5 min for open PRs,
   1 h for merged ones; a new commit invalidates). Add `--cached` for an instant read, `--max-age 0`
   to refetch everything.
@@ -59,14 +58,22 @@ lives in `CLAUDE.local.md` when the user has one.
 - `bin/orch-watch` runs in the pane to the right: it refreshes the board on Herdr events and every
   minute, plus the sidebar tokens (`ci` ✗/…/✓, `pr` queued/merged/closed, `fb` ✎ feedback, ↻ re-review),
   notifications (including CI turning green) and `TODO.md`.
-- Beans (`[beans]` in `orchestrator.toml`, the user's tracker): beans tagged as needing a decision, or
-  critical and ready, are inbox units or items on a workspace card (kinds `bean-decision`,
-  `bean-critical`); the other open beans are units with `bean: true`, a `group` (project) and a
-  `status` (doing, waiting, ready, blocked, draft). Read more with `beans list --json` and
-  `beans show <id>`. Create or update beans only when the user asks you to, and follow `beans prime`.
-- `bin/orch-pick` is the user's triage popup on `prefix+t`: enter jumps to a workspace (inbox:
+- Beans (`[beans]` in `orchestrator.toml`, the user's tracker): open beans are units with
+  `bean: true`, a `group` (project) and a `status` (doing, waiting, ready, blocked, draft). A bean
+  tagged as needing a decision, or critical and ready, is an item on the card of the workspace it
+  belongs to (kinds `bean-decision`, `bean-critical`), or else leads its project in the beans
+  section. In `--json` a workspace lists its other beans under `beans` (open ones, plus the one it
+  closed last as `done`). Read more with `beans list --json` and `beans show <id>`. Create or update
+  beans only when the user asks you to, and follow `beans prime`.
+- `bin/orch-pick` is the user's triage popup on `prefix+t`: enter jumps to a workspace (board items:
   opens the link), ctrl-o opens the PR/issue, ctrl-p/ctrl-s/ctrl-d park, snooze and mark done by
   editing `state/overrides.toml`. Point the user to it for quick triage instead of doing it for them.
+- `bin/orch-pomo` is the user's pomodoro timer (popup on `prefix+u`), see Focus below. Its `bar`
+  command is the line in Herdr's tab bar: the timer, then the next workspace that needs the user and
+  how many more do, each workspace followed by its bean (`[id title]`: the bean the item is about,
+  else the one the workspace touched last, else its only open bean). It reads `state/bar.json`, which
+  every full board run writes, and shortens itself to the tab row's width less `bar_reserve` columns
+  (`orchestrator.toml`); when Herdr's whole status area disappears, that setting is too low.
 
 ## Priorities
 
@@ -78,6 +85,28 @@ CLEANUP: merged or closed PRs whose worktree is still open.
 QUIET: nothing for the user to do.
 
 The script's ranking is a first pass; reorder when the details warrant it, and say why.
+
+## Focus
+
+The user works in pomodoro blocks: a focus phase about one or a few workspaces, then a break. What
+they struggle with is the wait while an agent works. Carry them across it: say whether anything
+needs them, and otherwise keep them where they are instead of opening something new.
+
+- `bin/orch-pomo status --json` gives the `phase` (`focus`, `break`, `over`, or null), when it
+  `ends`, the `focus` workspaces, `blocks_today` and `needs_you` (in a focus phase: the focus
+  workspaces whose agent is waiting; otherwise every workspace ranked NOW or SOON). The same block is
+  `pomodoro` in `bin/herdr-status --json`.
+- When the user asks, start, lengthen or end a block: `bin/orch-pomo start --on <label> [--on ...]
+  [--minutes N]`, `add <minutes>`, `break`, `stop`.
+- During a focus phase the board shows the focus workspaces and counts the rest as held, and
+  notifications about other workspaces wait for the break. Do the same: talk about the focus
+  workspaces, and give the rest as a count that keeps until the time the phase ends.
+- "What now?" gets one answer, not a list. Either the focus workspace whose agent is waiting, with
+  the next step; or, when they are all working, what the user is waiting for and since when, plus one
+  thing to do there meanwhile (read the plan or the diff so far, write the next prompt).
+- If the user raises something else mid-block, answer briefly and name it as something for the break.
+- On a break, or once it is over, give the short version of `/status`: what came in, at most three
+  items, and which workspace you would make the next block about.
 
 ## Talking to the user
 

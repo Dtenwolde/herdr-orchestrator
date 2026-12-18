@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+"""Pomodoro timer for Herdr with a focus: the workspaces a block is about.
+
+  bin/orch-pomo                                     menu (the Herdr popup): start a block, or stop / extend the running one
+  bin/orch-pomo start [--on LABEL]... [--minutes N]
+  bin/orch-pomo break [--minutes N]
+  bin/orch-pomo add MINUTES                         lengthen the running phase (a negative number shortens it)
+  bin/orch-pomo stop
+  bin/orch-pomo status [--json]
+  bin/orch-pomo bar                                 one line for Herdr's tab bar: the timer and what needs you next
+
+A block is a focus phase followed by a break. It lives in state/pomodoro.json; focus phases that ended are
+logged to state/pomodoro.jsonl. While a focus phase runs, the board (bin/herdr-status) shows only the focus
+workspaces and notifications about everything else wait for the break.
+
+The tab bar line is the timer followed by the top of the board's queue: the next workspace that needs you
+and how many more do, or that nothing is waiting. During a focus phase it only points at a focus workspace
+whose agent is waiting for you. A workspace is followed by its bean when it has one, id first:
+
+  → fix-null-join [x7q2 Null keys in the join…]: agent finished (+2)
+
+Herdr draws its status area only when that leaves 18 columns of the tab row for the tabs; otherwise all of
+it goes, clock included. So the line fits itself to the row in front of you: it takes the row's width less
+`bar_reserve` columns (orchestrator.toml) for the tabs and the other status entries, and shortens in steps:
+the bean's title is cut, then the reason, each left out once too little of it would remain; then the label
+is cut (the bean's id stays as long as a label does); then only the timer is left.
+
+`bar` runs every few seconds under whatever python3 a login shell finds, so everything it touches stays
+within the standard library of Python 3.9.
+"""
+import json
+import math
+import os
+import sys
+import time
+from datetime import date, datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+STATE = ROOT / "state" / "pomodoro.json"
+LOG = ROOT / "state" / "pomodoro.jsonl"
+QUEUE = ROOT / "state" / "bar.json"  # written by bin/herdr-status: the workspaces that need you, in board order
+OVER_SHOWN = 15 * 60  # "break over" stays up this long, then the timer clears
+QUEUE_FRESH = 300  # a queue older than this means the board watcher is not running; show the timer only
+LABEL_WIDTH, REASON_WIDTH, TITLE_WIDTH = 24, 40, 28
+LABEL_MIN, REASON_MIN, TITLE_MIN = 8, 12, 8  # cut shorter than this they say nothing, so they are left out instead
+REASON_KEEP = 16  # what a long reason keeps for itself before a bean's title gets room
+# Columns of the tab row the line leaves free (bar_reserve): the 18 Herdr wants for the tabs, plus room for
+# other status entries and their separators (a system line, the date and the time come to about 63).
+RESERVE = 84
+LINE_WIDTH = 44  # the line's width when Herdr does not say how wide the tab row is
+
+
+# ---------------------------------------------------------------------- state
+
+
+def load():
+    try:
+        state = json.loads(STATE.read_text())
+        return state if all(isinstance(state.get(key), (int, float)) for key in ("start", "focus_s", "break_s")) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def save(state):
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".json.%d.tmp" % os.getpid())
+    tmp.write_text(json.dumps(state) + "\n")
+    tmp.replace(STATE)
+
+
+def phase(state, now=None):
+    """(name, seconds): "focus" or "break" with the seconds left, "over" with the seconds since the break
+    ended, or (None, 0) when no block runs."""
+    if not state:
+        return None, 0
+    now = time.time() if now is None else now
+    focus_end = state["start"] + state["focus_s"]
+    break_end = focus_end + state["break_s"]
+    if now < focus_end:
+        return "focus", focus_end - now
+    if now < break_end:
+        return "break", break_end - now
+    if now - break_end < OVER_SHOWN:
+        return "over", now - break_end
+    return None, 0
+
+
+def blocks(day=None):
+    """Logged focus phases, of one day when given."""
+    try:
+        lines = LOG.read_text().splitlines()
+    except OSError:
+        return []
+    entries = []
+    for line in lines:
+        try:
+            entry = json.loads(line)
+            if day is None or date.fromtimestamp(entry["start"]) == day:
+                entries.append(entry)
+        except (ValueError, KeyError, TypeError, OSError):
+            continue
+    return entries
+
+
+def blocks_today(state, now):
+    """Focus phases completed today, counting one that has ended but is not logged yet."""
+    today = date.fromtimestamp(now)
+    done = sum(1 for entry in blocks(today) if entry.get("completed"))
+    if (state and state["focus_s"] and not state.get("logged") and now >= state["start"] + state["focus_s"]
+            and date.fromtimestamp(state["start"]) == today):
+        done += 1
+    return done
+
+
+def current(now=None):
+    """The running block as the board and the orchestrator see it, or None when no block runs."""
+    now = time.time() if now is None else now
+    state = load()
+    name, seconds = phase(state, now)
+    if name is None:
+        return None
+    focus_end = state["start"] + state["focus_s"]
+    return {"phase": name, "start": state["start"],
+            "ends": focus_end if name == "focus" else focus_end + state["break_s"],
+            "minutes_left": 0 if name == "over" else math.ceil(seconds / 60),
+            "focus": list(state.get("focus") or []), "blocks_today": blocks_today(state, now)}
+
+
+def describe(block):
+    """One line about a block from current(): its phase, when it ends, the focus and today's count."""
+    if not block:
+        return "no block running"
+    count, at = block["blocks_today"], datetime.fromtimestamp(block["ends"]).strftime("%H:%M")
+    if block["phase"] == "focus":
+        on = " on " + ", ".join(block["focus"]) if block["focus"] else ""
+        return "focus until %s%s · block %d today" % (at, on, count + 1)
+    done = "%d block%s today" % (count, "" if count == 1 else "s")
+    return ("break until %s · %s" if block["phase"] == "break" else "break over since %s · %s") % (at, done)
+
+
+def record(state, end, completed):
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a") as handle:
+        handle.write(json.dumps({"start": state["start"], "end": end, "planned_s": state["focus_s"],
+                                 "focus": state.get("focus") or [], "completed": completed}) + "\n")
+
+
+def settle(now=None):
+    """Log the focus phase of the block once it has run its course. True when this call logged it."""
+    state = load()
+    now = time.time() if now is None else now
+    if not state or not state["focus_s"] or state.get("logged") or now < state["start"] + state["focus_s"]:
+        return False
+    record(state, state["start"] + state["focus_s"], True)
+    save(dict(state, logged=True))
+    return True
+
+
+def finish(now):
+    """Close the running block before it is replaced or stopped; a focus phase cut short is logged as such."""
+    if settle(now):
+        return
+    state = load()
+    if state and state["focus_s"] and not state.get("logged") and now - state["start"] >= 60:
+        record(state, now, False)  # under a minute it was started by mistake
+
+
+def day_lines(day):
+    """Markdown lines about the focus blocks of a day, for the briefing; none when there were no blocks."""
+    entries = blocks(day)
+    if not entries:
+        return []
+    done = [entry for entry in entries if entry.get("completed")]
+    minutes = int(sum(entry["end"] - entry["start"] for entry in entries) // 60)
+    per = {}
+    for entry in done:
+        for label in entry.get("focus") or ["no workspace"]:
+            per[label] = per.get(label, 0) + 1
+    line = "- %d block%s, %dh %02dm in focus" % (len(done), "" if len(done) == 1 else "s", minutes // 60, minutes % 60)
+    if per:
+        line += ": " + ", ".join("%s ×%d" % pair for pair in sorted(per.items(), key=lambda pair: -pair[1]))
+    if len(entries) > len(done):
+        line += "; %d cut short" % (len(entries) - len(done))
+    return [line]
+
+
+# -------------------------------------------------------------------- tab bar
+
+
+def clip(text, width=LABEL_WIDTH):
+    return text if len(text) <= width else text[:max(width - 1, 0)].rstrip(" ,:;([") + "…"
+
+
+def snapshot(now=None):
+    """state/bar.json as the board last wrote it; None when that is too long ago."""
+    try:
+        data = json.loads(QUEUE.read_text())
+        now = time.time() if now is None else now
+        return data if now - data.get("generated", 0) <= QUEUE_FRESH else None
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
+def queue(state=None, now=None, data=None):
+    """(the workspaces that need you elsewhere, how many are running), as of the board's last run; None when
+    that is too long ago. With the state of a focus phase: only its workspaces whose agent is waiting."""
+    data = data or snapshot(now)
+    if data is None:
+        return None
+    here = os.environ.get("HERDR_ACTIVE_WORKSPACE_ID")  # the workspace you are looking at needs no pointer
+    waiting = [entry for entry in data.get("next", [])
+               if not (here and entry.get("local") and entry.get("workspace_id") == here)]
+    if state is not None:
+        waiting = [entry for entry in waiting if entry.get("agent") and entry["workspace"] in (state.get("focus") or [])]
+    return waiting, data.get("running", 0)
+
+
+def row_width():
+    """Columns of the tab row in front of you (the area of the focused tab); None when Herdr does not say."""
+    import shutil
+    import subprocess
+
+    herdr = os.environ.get("HERDR_BIN_PATH") or shutil.which("herdr") or str(Path.home() / ".local" / "bin" / "herdr")
+    try:
+        out = subprocess.run([herdr, "pane", "layout"], capture_output=True, text=True, timeout=1).stdout
+        width = json.loads(out)["result"]["layout"]["area"]["width"]
+        return width if isinstance(width, int) and width > 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return None
+
+
+def budget(data=None):
+    """Columns the line may take: the tab row less the reserve for the tabs and the other status entries."""
+    reserve = (data or {}).get("reserve")
+    row = row_width()
+    return LINE_WIDTH if row is None else row - (reserve if isinstance(reserve, int) else RESERVE)
+
+
+def named(label, room):
+    """The label within `room` columns; "" when that would leave too little of it."""
+    label = clip(label)
+    return clip(label, room) if room >= min(len(label), LABEL_MIN) else ""
+
+
+def described(workspace, bean, reason, room):
+    """workspace [id title]: reason, within `room` columns; "" when not even a label fits. The label and the
+    bean's id come first, then a start of the reason; the bean's title gets what that leaves and the reason
+    whatever the title does not take."""
+    ident = str(bean["id"]) if isinstance(bean, dict) and bean.get("id") else ""
+    label = named(workspace, room - len(" []") - len(ident)) if ident else ""
+    if not label:  # no bean, or no room for its id next to a label
+        ident, label = "", named(workspace, room)
+        if not label:
+            return ""
+    rest = room - len(label) - (len(" []") + len(ident) if ident else 0)  # for ": reason" and " title"
+    reason = clip(reason or "", REASON_WIDTH)
+    if not (reason and rest - len(": ") >= min(len(reason), REASON_MIN)):
+        reason = ""
+    title = clip(str(bean.get("title") or ""), TITLE_WIDTH) if ident else ""
+    for_title = rest - len(" ") - (len(": ") + min(len(reason), REASON_KEEP) if reason else 0)
+    title = clip(title, for_title) if title and for_title >= min(len(title), TITLE_MIN) else ""
+    rest -= len(" ") + len(title) if title else 0
+    text = label + (" [%s%s]" % (ident, " " + title if title else "") if ident else "")
+    return text + (": " + clip(reason, rest - len(": ")) if reason else "")
+
+
+def pointer(waiting, room):
+    """→ workspace [bean]: why (+ how many more), within `room` columns; "" when not even a label fits."""
+    first = waiting[0]
+    more = " (+%d)" % (len(waiting) - 1) if len(waiting) > 1 else ""
+    text = described(first["workspace"], first.get("bean"), first.get("text"), room - len("→ ") - len(more))
+    return "→ %s%s" % (text, more) if text else ""
+
+
+def bar(now=None, width=None):
+    """The line, within `width` columns (default: what the tab row in front of you has room for)."""
+    state = load()
+    name, seconds = phase(state, now)
+    timer = {"focus": "● %dm" % math.ceil(seconds / 60), "break": "○ break %dm" % math.ceil(seconds / 60),
+             "over": "○ break over" + (" %dm" % (seconds // 60) if seconds >= 60 else "")}.get(name, "")
+    data = snapshot(now)
+    found = queue(state if name == "focus" else None, now, data)
+    if not timer and found is None:
+        return ""
+    width = budget(data) if width is None else width
+    room = width - len(timer) - (1 if timer else 0)
+    waiting, running = found or ([], 0)
+    if waiting:
+        rest = pointer(waiting, room)
+    elif name == "focus":
+        labels = state.get("focus") or []
+        more = " +%d" % (len(labels) - 1) if len(labels) > 1 else ""
+        beans = (data or {}).get("beans")
+        label = described(labels[0], beans.get(labels[0]) if isinstance(beans, dict) else None, "",
+                          room - len(more)) if labels else ""
+        rest = label + more if label else ""
+    elif found is None:
+        rest = ""
+    else:
+        rest = "✓ nothing waiting" + (", %d running" % running if running else "")
+        rest = rest if len(rest) <= room else "✓ nothing waiting" if len("✓ nothing waiting") <= room else ""
+    line = (timer + " " + rest).strip()
+    return line if len(line) <= width else timer if len(timer) <= width else ""
+
+
+# ------------------------------------------------------------------- commands
+
+
+def board():
+    """bin/herdr-status as a module: the settings, the board's units and its colours."""
+    import importlib.machinery
+    import importlib.util
+
+    if "herdr_status" not in sys.modules:
+        if __name__ == "__main__":
+            sys.modules.setdefault("orch_pomo", sys.modules["__main__"])  # the name herdr-status loads this file under
+        loader = importlib.machinery.SourceFileLoader("herdr_status", str(HERE / "herdr-status"))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader("herdr_status", loader))
+        sys.modules["herdr_status"] = module
+        loader.exec_module(module)
+    return sys.modules["herdr_status"]
+
+
+def settings():
+    """[pomodoro] in orchestrator.toml: minutes of focus, break and long_break, and long_every (blocks)."""
+    return board().load_config()[0]["pomodoro"]
+
+
+def start(labels, minutes=None):
+    now = time.time()
+    finish(now)
+    cfg = settings()
+    long_break = cfg["long_every"] and (blocks_today(None, now) + 1) % cfg["long_every"] == 0
+    save({"start": now, "focus_s": round((minutes or cfg["focus"]) * 60),
+          "break_s": round((cfg["long_break"] if long_break else cfg["break"]) * 60), "focus": list(labels)})
+
+
+def take_break(minutes=None):
+    now = time.time()
+    finish(now)
+    save({"start": now, "focus_s": 0, "break_s": round((minutes or settings()["break"]) * 60), "focus": []})
+
+
+def add(minutes):
+    """Lengthen the running phase; with a negative number it ends no earlier than now."""
+    now = time.time()
+    state = load()
+    name, seconds = phase(state, now)
+    if name not in ("focus", "break"):
+        return False
+    key = "focus_s" if name == "focus" else "break_s"
+    state[key] += max(round(minutes * 60), -int(seconds))
+    save(state)
+    return True
+
+
+def stop():
+    finish(time.time())
+    try:
+        STATE.unlink()
+    except OSError:
+        pass
+
+
+def workspaces():
+    """The board's workspaces, most urgent first, as ranked units; one per label."""
+    hs = board()
+    try:
+        units = json.loads(hs.ITEMS_FILE.read_text())["units"]
+    except (OSError, ValueError, KeyError):
+        return []
+    hs.rank(units, hs.load_overrides()[0])
+    seen, found = set(), []
+    for unit in units:
+        if not unit.get("board") and unit["workspace"] not in seen:
+            seen.add(unit["workspace"])
+            found.append(unit)
+    return found
+
+
+def resolve(names):
+    """Workspace labels for what was typed: the exact label, or the only one that contains the text."""
+    labels = [unit["workspace"] for unit in workspaces()]
+    found = []
+    for name in names:
+        hits = [name] if name in labels or not labels else [l for l in labels if name.lower() in l.lower()]
+        if len(hits) != 1:
+            sys.exit("orch-pomo: %s workspace matches %r%s" % (
+                "more than one" if hits else "no", name, ": " + ", ".join(hits[:8]) if hits else ""))
+        found.append(hits[0])
+    return list(dict.fromkeys(found))
+
+
+def status(as_json):
+    block = current()
+    if as_json:
+        state = load()
+        os.environ.pop("HERDR_ACTIVE_WORKSPACE_ID", None)  # report every waiting workspace, also this one
+        block = block or {"phase": None, "blocks_today": blocks_today(state, time.time())}
+        found = queue(state if block["phase"] == "focus" else None)
+        block["needs_you"] = None if found is None else [entry["workspace"] for entry in found[0]]
+        print(json.dumps(block, indent=1))
+    else:
+        print(describe(block) if block else "no block running · %d today" % blocks_today(None, time.time()))
+
+
+# ----------------------------------------------------------------------- menu
+
+
+def here(units):
+    """Of these units, the one of the workspace the popup was opened from."""
+    active = os.environ.get("HERDR_ACTIVE_WORKSPACE_ID")
+    return next((u for u in units if active and not u.get("machine") and u["workspace_id"] == active), None)
+
+
+def fzf(rows, header, prompt, expect=(), multi=False):
+    """(key, chosen row ids); (None, []) when the menu was closed."""
+    import subprocess
+
+    cmd = ["fzf", "--ansi", "--delimiter=\t", "--with-nth=2", "--no-sort", "--layout=reverse", "--border",
+           "--info=inline", "--prompt=" + prompt, "--header=" + header]
+    cmd += ["--expect=" + ",".join(expect)] if expect else []
+    cmd += ["--multi"] if multi else []
+    picked = subprocess.run(cmd, input="\n".join("%s\t%s" % row for row in rows), capture_output=True, text=True,
+                            env=dict(os.environ, ORCH_COLOR="1"))
+    if picked.returncode != 0:
+        return None, []
+    lines = picked.stdout.splitlines()
+    key = lines.pop(0).strip() if expect and lines else ""
+    return key, [line.split("\t", 1)[0] for line in lines if line.strip()]
+
+
+def start_menu(block):
+    """Pick what the next block is about; the workspace the popup was opened from comes first."""
+    hs = board()
+    units = workspaces()
+    current_unit = here(units)
+    if current_unit:
+        units = [current_unit] + [u for u in units if u is not current_unit]
+    rows = []
+    for index, unit in enumerate(units):
+        items = hs.visible_items(unit)
+        reason = hs.re.sub(r"\bagent w[0-9A-Za-z]+:p\d+ ", "agent ", hs.item_text(items[0])) if items else ""
+        quiet = unit["priority"] in (hs.QUIET, hs.PARKED)
+        rows.append((index, "%s %s %s" % (hs.paint("●", hs.PRIO_COLORS[unit["priority"]]),
+                                          hs.paint("%-34s" % hs.clip(unit["workspace"], 34), bold=True),
+                                          hs.paint(reason, "comment" if quiet else None))))
+    rows.append(("-", "%s %s" % (hs.paint("○", "comment"), hs.paint("no workspace, just the timer", "comment"))))
+    cfg = settings()
+    clear = {"break": " · ctrl-x end the break", "over": " · ctrl-x clear the timer"}.get(block["phase"]) if block else ""
+    header = ("enter focus %dm · tab select several · ctrl-t other length · ctrl-r break %dm%s · esc close\n%s" % (
+        cfg["focus"], cfg["break"], clear, describe(block)))
+    key, chosen = fzf(rows, header, "focus on > ", ("ctrl-t", "ctrl-r") + (("ctrl-x",) if block else ()), multi=True)
+    if key is None:
+        return None
+    if key == "ctrl-r":
+        take_break()
+    elif key == "ctrl-x":
+        stop()
+    else:
+        minutes = None
+        if key == "ctrl-t":
+            try:
+                minutes = float(input("minutes > ").strip())
+            except (ValueError, KeyboardInterrupt, EOFError):
+                return "no block started"
+            if minutes <= 0:
+                return "no block started"
+        start([units[int(index)]["workspace"] for index in chosen if index != "-"], minutes)
+    return describe(current())
+
+
+def running_menu(block):
+    hs = board()
+    current_unit = here(workspaces())
+    rows = [("stop", "stop     end the block now"),
+            ("break", "break    take the break now"),
+            ("more", "+5       five more minutes")]
+    if current_unit and current_unit["workspace"] not in block["focus"]:
+        rows.append(("here", "add      add %s to the focus" % current_unit["workspace"]))
+    _, chosen = fzf(rows, hs.paint(describe(block), bold=True) + "\nenter choose · esc close", "pomodoro > ")
+    if not chosen:
+        return None
+    if chosen[0] == "stop":
+        stop()
+    elif chosen[0] == "break":
+        take_break()
+    elif chosen[0] == "more":
+        add(5)
+    else:
+        state = load()
+        save(dict(state, focus=list(state.get("focus") or []) + [current_unit["workspace"]]))
+    return describe(current())
+
+
+def menu():
+    block = current()
+    result = running_menu(block) if block and block["phase"] == "focus" else start_menu(block)
+    if result:
+        print(result)
+        time.sleep(0.8)  # the popup closes with the command; leave the confirmation up for a moment
+
+
+def main():
+    if sys.argv[1:] == ["bar"]:
+        print(bar())
+        return
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    commands = parser.add_subparsers(dest="command")
+    starting = commands.add_parser("start", help="start a focus block")
+    starting.add_argument("--on", action="append", default=[], metavar="LABEL",
+                          help="a workspace this block is about (its label, or text only one label contains)")
+    starting.add_argument("--minutes", type=float, help="length of the focus phase (default: [pomodoro] focus)")
+    resting = commands.add_parser("break", help="start a break now")
+    resting.add_argument("--minutes", type=float, help="length of the break (default: [pomodoro] break)")
+    adding = commands.add_parser("add", help="lengthen the running phase")
+    adding.add_argument("minutes", type=float)
+    commands.add_parser("stop", help="stop the block")
+    reporting = commands.add_parser("status", help="what is running")
+    reporting.add_argument("--json", action="store_true")
+    commands.add_parser("bar", help="one line for Herdr's tab bar")
+    commands.add_parser("menu", help="the popup (also what running without a command does)")
+    args = parser.parse_args()
+    if args.command in (None, "menu"):
+        return menu()
+    if args.command == "status":
+        return status(args.json)
+    if args.command == "start":
+        start(resolve(args.on), args.minutes)
+    elif args.command == "break":
+        take_break(args.minutes)
+    elif args.command == "stop":
+        stop()
+    elif args.command == "add" and not add(args.minutes):
+        sys.exit("orch-pomo: no block is running")
+    status(False)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print()

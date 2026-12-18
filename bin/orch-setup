@@ -2,7 +2,8 @@
 """Set up the orchestrator: check requirements, create local files, wire up Herdr, launch the workspace.
 
   bin/orch-setup              check requirements and create state/overrides.toml
-  bin/orch-setup --config     also add the sidebar tokens and the prefix+t popup to Herdr's config.toml
+  bin/orch-setup --config     also add the sidebar tokens, the tab bar line and the two popups (triage on
+                              prefix+t, pomodoro on prefix+u) to Herdr's config.toml
   bin/orch-setup --launch     also open an "orchestrator" workspace: Claude on the left, the board on the right
 
 Nothing here touches your repositories. --config backs up config.toml first, validates the result with
@@ -21,6 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 HERDR_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "herdr" / "config.toml"
 POPUP_KEY = "prefix+t"
+POMO_KEY = "prefix+u"
 MARKER = "# orchestrator:"
 
 SIDEBAR_TOKENS = '''  [{ token = "$ci", bold = true, rules = [
@@ -44,6 +46,34 @@ def popup_block(key):
     return (f"{MARKER} triage popup: enter jumps, ctrl-o opens the link, ctrl-p park, ctrl-s snooze, ctrl-d done\n"
             f"[[keys.command]]\nkey = \"{key}\"\ntype = \"popup\"\ncommand = \"{ROOT / 'bin' / 'orch-pick'}\"\n"
             "width = \"90%\"\nheight = \"85%\"\n")
+
+
+def pomo_block(key):
+    return (f"{MARKER} pomodoro popup: pick what the next focus block is about, or stop / extend the running one\n"
+            f"[[keys.command]]\nkey = \"{key}\"\ntype = \"popup\"\ncommand = \"{ROOT / 'bin' / 'orch-pomo'}\"\n"
+            "width = \"70%\"\nheight = \"60%\"\n")
+
+
+def tab_bar_entry():
+    return (f"  {MARKER} pomodoro timer and the next workspace that needs you (bin/orch-pomo)\n"
+            f"  {{ type = \"command\", command = \"{ROOT / 'bin' / 'orch-pomo'} bar\", interval_seconds = 5, "
+            "timeout_seconds = 3 },\n")
+
+
+def with_tab_bar(text):
+    """config.toml with the orchestrator's line as the first entry of [ui] tab_bar_right."""
+    array = re.search(r"(?m)^[ \t]*tab_bar_right[ \t]*=[ \t]*\[", text)
+    if array:
+        rest = text[array.end():]
+        line_end = re.match(r"[ \t]*\n", rest)
+        if line_end:
+            return text[:array.end()] + line_end.group(0) + tab_bar_entry() + rest[line_end.end():]
+        return text[:array.end()] + "\n" + tab_bar_entry() + rest
+    setting = "tab_bar_right = [\n" + tab_bar_entry() + "]\n"
+    table = re.search(r"(?m)^[ \t]*\[ui\][ \t]*(#.*)?\n", text)
+    if table:
+        return text[:table.end()] + setting + text[table.end():]
+    return (text.rstrip() + "\n\n" if text.strip() else "") + "[ui]\n" + setting
 
 
 def ok(text):
@@ -91,7 +121,7 @@ def check():
         good = False
     else:
         ok("gh logged in")
-    for tool, why in (("git", "required"), ("fzf", "for the prefix+t popup"), ("ssh", "for remote Herdr machines")):
+    for tool, why in (("git", "required"), ("fzf", "for the popups"), ("ssh", "for remote Herdr machines")):
         if shutil.which(tool):
             ok(tool)
         elif tool == "git":
@@ -134,7 +164,12 @@ def configure(custom_path=False):
         HERDR_CONFIG.write_text("")
     old = HERDR_CONFIG.read_text()
     defaults = output(["herdr", "--default-config"])[1]
-    additions = []
+    text, additions = old, []
+
+    if f"{ROOT / 'bin' / 'orch-pomo'} bar" in old:
+        ok("tab bar line already configured")
+    else:
+        text = with_tab_bar(old)
 
     if re.search(r"(?m)^\s*\[ui\.sidebar\.spaces\]", old):
         if "$ci" in old:
@@ -153,11 +188,19 @@ def configure(custom_path=False):
     else:
         additions.append(popup_block(POPUP_KEY))
 
-    if not additions:
+    if f'"{ROOT / "bin" / "orch-pomo"}"' in old:
+        ok("pomodoro popup already bound")
+    elif POMO_KEY in used_keys(old) or f'"{POMO_KEY}"' in defaults:
+        warn(f"{POMO_KEY} is taken; add this with a free key yourself:")
+        print("\n".join("      " + line for line in pomo_block("prefix+<key>").splitlines()))
+    else:
+        additions.append(pomo_block(POMO_KEY))
+
+    if text == old and not additions:
         return
     backup = HERDR_CONFIG.with_name(f"config.toml.bak-orchestrator-{datetime.now():%Y%m%d-%H%M%S}")
     shutil.copy(HERDR_CONFIG, backup)
-    HERDR_CONFIG.write_text((old.rstrip() + "\n\n" if old.strip() else "") + "\n".join(additions))
+    HERDR_CONFIG.write_text("\n".join(([text.rstrip() + "\n"] if text.strip() else []) + additions))
     env = dict(os.environ, XDG_CONFIG_HOME=str(HERDR_CONFIG.parent.parent)) if custom_path else None
     proc = subprocess.run(["herdr", "config", "check"], capture_output=True, text=True, env=env)
     code, text = proc.returncode, (proc.stdout + proc.stderr).strip()
@@ -210,7 +253,8 @@ def launch():
 def main():
     global HERDR_CONFIG
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--config", action="store_true", help="add sidebar tokens and the popup to Herdr's config")
+    parser.add_argument("--config", action="store_true",
+                        help="add the sidebar tokens, the tab bar line and the popups to Herdr's config")
     parser.add_argument("--launch", action="store_true", help="open the orchestrator workspace")
     parser.add_argument("--herdr-config", type=Path, help=f"Herdr config.toml to edit (default {HERDR_CONFIG})")
     args = parser.parse_args()
